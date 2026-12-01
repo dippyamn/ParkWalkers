@@ -14,11 +14,6 @@ Config and graph live in `plugins/ParkWalkers/` (`config.json`, `graph.json`).
 Default person is a Mannequin (Paper 1.21.9+), with optional skins from `skins` in the config. On older servers an
 unknown entity type falls back to Villager.
 
-## Building
-Option A, on your PC: install JDK 21 and Gradle 8.x, then `gradle build`. The jar is in `build/libs/`.
-Option B, no Java needed: push this folder to a GitHub repo. The included workflow (`.github/workflows/build.yml`)
-builds it; download the jar from the Actions tab.
-To target a newer Paper API, edit `paper_api_version` in `gradle.properties`.
 
 ## Authoring walkways (op only)
 Stand where the path should go:
