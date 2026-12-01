@@ -1,0 +1,33 @@
+plugins {
+    id 'java'
+}
+
+group = 'dev.parkwalkers'
+version = project.plugin_version
+
+repositories {
+    mavenCentral()
+    maven { url = 'https://repo.papermc.io/repository/maven-public/' }
+}
+
+dependencies {
+    compileOnly "io.papermc.paper:paper-api:${project.paper_api_version}"
+}
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(project.java_version as int)
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = project.java_version as int
+}
+
+processResources {
+    inputs.property 'version', project.version
+    filesMatching('plugin.yml') { expand 'version': project.version }
+}
+
+jar {
+    archiveBaseName = 'ParkWalkers'
+}

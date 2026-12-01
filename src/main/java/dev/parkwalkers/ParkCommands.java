@@ -1,0 +1,459 @@
+package dev.parkwalkers;
+
+import com.mojang.brigadier.Command;
+import com.mojang.brigadier.tree.LiteralCommandNode;
+import com.mojang.brigadier.arguments.DoubleArgumentType;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.context.CommandContext;
+import com.mojang.brigadier.suggestion.SuggestionProvider;
+import dev.parkwalkers.Graph.Node;
+import io.papermc.paper.command.brigadier.CommandSourceStack;
+import io.papermc.paper.command.brigadier.Commands;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+import org.bukkit.Location;
+import org.bukkit.World;
+import org.bukkit.entity.Player;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+
+final class ParkCommands {
+    private ParkCommands() {}
+
+    private static final UUID CONSOLE = new UUID(0, 0);
+    /** Per-admin "last node added", so consecutive /parkwalk node add calls chain together. */
+    private static final Map<UUID, String> anchors = new HashMap<>();
+
+    private static final SuggestionProvider<CommandSourceStack> NODES = (ctx, b) -> {
+        for (Node n : Manager.graph.all()) b.suggest(n.name);
+        return b.buildFuture();
+    };
+
+    static String anchorOf(UUID who) { return anchors.get(who); }
+
+    static LiteralCommandNode<CommandSourceStack> build() {
+        return Commands.literal("parkwalk")
+                .requires(src -> src.getSender().hasPermission("parkwalkers.admin"))
+                .then(Commands.literal("node")
+                        .then(Commands.literal("add")
+                                .executes(c -> addNode(c, null, true))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .executes(c -> addNode(c, StringArgumentType.getString(c, "name"), true))
+                                        .then(Commands.literal("detached")
+                                                .executes(c -> addNode(c, StringArgumentType.getString(c, "name"), false)))))
+                        .then(Commands.literal("remove")
+                                .then(Commands.argument("name", StringArgumentType.word()).suggests(NODES)
+                                        .executes(ParkCommands::removeNode)))
+                        .then(Commands.literal("anchor")
+                                .then(Commands.argument("name", StringArgumentType.word()).suggests(NODES)
+                                        .executes(ParkCommands::anchor)))
+                        .then(Commands.literal("stop")
+                                .then(Commands.argument("name", StringArgumentType.word()).suggests(NODES)
+                                        .then(Commands.argument("minSec", DoubleArgumentType.doubleArg(0))
+                                                .then(Commands.argument("maxSec", DoubleArgumentType.doubleArg(0))
+                                                        .executes(ParkCommands::stop)))))
+                        .then(Commands.literal("weight")
+                                .then(Commands.argument("name", StringArgumentType.word()).suggests(NODES)
+                                        .then(Commands.argument("weight", DoubleArgumentType.doubleArg(0))
+                                                .executes(ParkCommands::weight))))
+                        .then(Commands.literal("radius")
+                                .then(Commands.argument("name", StringArgumentType.word()).suggests(NODES)
+                                        .then(Commands.argument("radius", DoubleArgumentType.doubleArg(0.5, 32))
+                                                .executes(ParkCommands::radius))))
+                        .then(Commands.literal("move")
+                                .then(Commands.argument("name", StringArgumentType.word()).suggests(NODES)
+                                        .executes(c -> move(c, true))
+                                        .then(Commands.argument("x", DoubleArgumentType.doubleArg())
+                                                .then(Commands.argument("y", DoubleArgumentType.doubleArg())
+                                                        .then(Commands.argument("z", DoubleArgumentType.doubleArg())
+                                                                .executes(c -> move(c, false)))))))
+                        .then(Commands.literal("rename")
+                                .then(Commands.argument("name", StringArgumentType.word()).suggests(NODES)
+                                        .then(Commands.argument("newName", StringArgumentType.word())
+                                                .executes(ParkCommands::rename))))
+                        .then(Commands.literal("insert")
+                                .then(Commands.argument("a", StringArgumentType.word()).suggests(NODES)
+                                        .then(Commands.argument("b", StringArgumentType.word()).suggests(NODES)
+                                                .executes(c -> insert(c, false, false))
+                                                .then(Commands.argument("name", StringArgumentType.word())
+                                                        .executes(c -> insert(c, false, true))))))
+                        .then(Commands.literal("split")
+                                .then(Commands.argument("a", StringArgumentType.word()).suggests(NODES)
+                                        .then(Commands.argument("b", StringArgumentType.word()).suggests(NODES)
+                                                .executes(c -> insert(c, true, false))
+                                                .then(Commands.argument("name", StringArgumentType.word())
+                                                        .executes(c -> insert(c, true, true))))))
+                        .then(Commands.literal("info")
+                                .then(Commands.argument("name", StringArgumentType.word()).suggests(NODES)
+                                        .executes(ParkCommands::info)))
+                        .then(Commands.literal("list").executes(ParkCommands::list)))
+                .then(Commands.literal("link")
+                        .then(Commands.argument("a", StringArgumentType.word()).suggests(NODES)
+                                .then(Commands.argument("b", StringArgumentType.word()).suggests(NODES)
+                                        .executes(c -> link(c, true)))))
+                .then(Commands.literal("unlink")
+                        .then(Commands.argument("a", StringArgumentType.word()).suggests(NODES)
+                                .then(Commands.argument("b", StringArgumentType.word()).suggests(NODES)
+                                        .executes(c -> link(c, false)))))
+                .then(Commands.literal("spawn")
+                        .then(Commands.argument("groups", IntegerArgumentType.integer(1, 10000))
+                                .then(Commands.argument("minSize", IntegerArgumentType.integer(1, 16))
+                                        .then(Commands.argument("maxSize", IntegerArgumentType.integer(1, 16))
+                                                .executes(ParkCommands::spawn)))))
+                .then(Commands.literal("clear").executes(ParkCommands::clear))
+                .then(Commands.literal("status").executes(ParkCommands::status))
+                .then(Commands.literal("reload").executes(c -> {
+                    Manager.reload();
+                    return ok(c, "Reloaded config and graph. (Undo history cleared.)");
+                }))
+                // ---- authoring tools ----
+                .then(Commands.literal("show")
+                        .executes(c -> toggleShow(c, null))
+                        .then(Commands.literal("on").executes(c -> toggleShow(c, true)))
+                        .then(Commands.literal("off").executes(c -> toggleShow(c, false))))
+                .then(Commands.literal("debug")
+                        .executes(c -> toggleDebug(c, null))
+                        .then(Commands.literal("on").executes(c -> toggleDebug(c, true)))
+                        .then(Commands.literal("off").executes(c -> toggleDebug(c, false)))
+                        .then(Commands.literal("stuck").executes(ParkCommands::debugStuck))
+                        .then(Commands.literal("clear").executes(c -> {
+                            int n = Viz.spots.size();
+                            Viz.spots.clear();
+                            return ok(c, "Cleared " + n + " stuck hot spots.");
+                        })))
+                .then(Commands.literal("undo")
+                        .executes(c -> undo(c, 1, true))
+                        .then(Commands.argument("steps", IntegerArgumentType.integer(1, 50))
+                                .executes(c -> undo(c, IntegerArgumentType.getInteger(c, "steps"), true))))
+                .then(Commands.literal("redo")
+                        .executes(c -> undo(c, 1, false))
+                        .then(Commands.argument("steps", IntegerArgumentType.integer(1, 50))
+                                .executes(c -> undo(c, IntegerArgumentType.getInteger(c, "steps"), false))))
+                .then(Commands.literal("history").executes(ParkCommands::history))
+                .build();
+    }
+
+    // ---------- helpers ----------
+
+    private static int ok(CommandContext<CommandSourceStack> c, String msg) {
+        c.getSource().getSender().sendMessage(Component.text(msg));
+        return Command.SINGLE_SUCCESS;
+    }
+
+    private static int fail(CommandContext<CommandSourceStack> c, String msg) {
+        c.getSource().getSender().sendMessage(Component.text(msg, NamedTextColor.RED));
+        return 0;
+    }
+
+    private static UUID who(CommandSourceStack s) {
+        return s.getSender() instanceof Player p ? p.getUniqueId() : CONSOLE;
+    }
+
+    private record Result(String error, String message) {
+        static Result ok(String m) { return new Result(null, m); }
+        static Result err(String m) { return new Result(m, null); }
+    }
+
+    private interface Edit { Result run(); }
+
+    /**
+     * Runs one undoable edit: snapshot first, and only if the edit succeeds is the snapshot pushed
+     * onto the undo stack and the result saved + synced to the live groups.
+     */
+    private static int edit(CommandContext<CommandSourceStack> c, String label, Edit e) {
+        History.Snap before = History.capture(label, anchors.get(who(c.getSource())));
+        Result r = e.run();
+        if (r.error() != null) return fail(c, r.error());
+        History.push(before);
+        Manager.saveAll();
+        Manager.sync();
+        return ok(c, r.message());
+    }
+
+    private static World worldOf(CommandSourceStack s) { return s.getLocation().getWorld(); }
+
+    private static double snapXZ(double v) { return Math.floor(v) + 0.5; }
+    private static double snapY(double v) { return Math.round(v * 16.0) / 16.0; }
+
+    private static String fmt(double v) { return String.format(Locale.ROOT, "%.1f", v); }
+
+    // ---------- node commands (all undoable) ----------
+
+    private static int addNode(CommandContext<CommandSourceStack> c, String name, boolean chain) {
+        CommandSourceStack s = c.getSource();
+        return edit(c, "node add " + (name == null ? "(auto)" : name), () -> {
+            String dim = Manager.dimId(worldOf(s));
+            Location p = s.getLocation();
+            String nm = name == null ? Manager.graph.freshName() : name;
+            Node n = Manager.graph.add(nm, dim, snapXZ(p.getX()), snapY(p.getY()), snapXZ(p.getZ()));
+            if (n == null) return Result.err("Node '" + nm + "' already exists.");
+
+            String msg = "Added node '" + nm + "'";
+            String prev = anchors.get(who(s));
+            if (chain && prev != null) {
+                Node pn = Manager.graph.get(prev);
+                if (pn != null && Manager.graph.link(prev, nm)) msg += " linked to '" + prev + "'";
+            }
+            anchors.put(who(s), nm);
+            return Result.ok(msg + ".");
+        });
+    }
+
+    private static int removeNode(CommandContext<CommandSourceStack> c) {
+        String name = StringArgumentType.getString(c, "name");
+        return edit(c, "node remove " + name, () -> {
+            if (!Manager.graph.remove(name)) return Result.err("No such node.");
+            return Result.ok("Removed '" + name + "'. (/parkwalk undo brings it back.)");
+        });
+    }
+
+    private static int anchor(CommandContext<CommandSourceStack> c) {
+        String name = StringArgumentType.getString(c, "name");
+        if (Manager.graph.get(name) == null) return fail(c, "No such node.");
+        anchors.put(who(c.getSource()), name);
+        return ok(c, "Next 'node add' will link to '" + name + "'.");
+    }
+
+    private static int stop(CommandContext<CommandSourceStack> c) {
+        String name = StringArgumentType.getString(c, "name");
+        double a = DoubleArgumentType.getDouble(c, "minSec"), b = DoubleArgumentType.getDouble(c, "maxSec");
+        return edit(c, "node stop " + name, () -> {
+            Node n = Manager.graph.get(name);
+            if (n == null) return Result.err("No such node.");
+            n.dwellMin = Math.min(a, b);
+            n.dwellMax = Math.max(a, b);
+            return Result.ok("'" + n.name + "' is now a stop (" + n.dwellMin + "-" + n.dwellMax + "s). Use 0 0 to undo.");
+        });
+    }
+
+    private static int weight(CommandContext<CommandSourceStack> c) {
+        String name = StringArgumentType.getString(c, "name");
+        double w = DoubleArgumentType.getDouble(c, "weight");
+        return edit(c, "node weight " + name, () -> {
+            Node n = Manager.graph.get(name);
+            if (n == null) return Result.err("No such node.");
+            n.weight = w;
+            return Result.ok("'" + n.name + "' weight = " + n.weight);
+        });
+    }
+
+    private static int radius(CommandContext<CommandSourceStack> c) {
+        String name = StringArgumentType.getString(c, "name");
+        double r = DoubleArgumentType.getDouble(c, "radius");
+        return edit(c, "node radius " + name, () -> {
+            Node n = Manager.graph.get(name);
+            if (n == null) return Result.err("No such node.");
+            n.radius = r;
+            return Result.ok("'" + n.name + "' radius = " + n.radius + " (path width / area to explore)");
+        });
+    }
+
+    /** move <name> = to where you stand; move <name> x y z = to exact coordinates (no ~ support). */
+    private static int move(CommandContext<CommandSourceStack> c, boolean here) {
+        CommandSourceStack s = c.getSource();
+        String name = StringArgumentType.getString(c, "name");
+        return edit(c, "node move " + name, () -> {
+            Node n = Manager.graph.get(name);
+            if (n == null) return Result.err("No such node.");
+            String dim = Manager.dimId(worldOf(s));
+            if (!dim.equals(n.dim) && !n.links.isEmpty()) {
+                return Result.err("'" + name + "' is linked to nodes in " + n.dim + ". Stand in that dimension, or unlink it first.");
+            }
+            double x, y, z;
+            if (here) {
+                Location p = s.getLocation();
+                x = snapXZ(p.getX()); y = snapY(p.getY()); z = snapXZ(p.getZ());
+            } else {
+                x = DoubleArgumentType.getDouble(c, "x");
+                y = DoubleArgumentType.getDouble(c, "y");
+                z = DoubleArgumentType.getDouble(c, "z");
+            }
+            Manager.graph.move(name, dim, x, y, z);
+            return Result.ok("Moved '" + name + "' to " + fmt(x) + " " + fmt(y) + " " + fmt(z) + ".");
+        });
+    }
+
+    private static int rename(CommandContext<CommandSourceStack> c) {
+        String from = StringArgumentType.getString(c, "name"), to = StringArgumentType.getString(c, "newName");
+        return edit(c, "node rename " + from + " " + to, () -> {
+            String err = Manager.graph.rename(from, to);
+            if (err != null) return Result.err(err);
+            anchors.replaceAll((k, v) -> v.equals(from) ? to : v);
+            return Result.ok("Renamed '" + from + "' to '" + to + "'.");
+        });
+    }
+
+    /**
+     * insert a b [name]: puts a new node where YOU stand and re-routes the link a-b through it.
+     * split  a b [name]: same, but at the midpoint of a-b.
+     */
+    private static int insert(CommandContext<CommandSourceStack> c, boolean mid, boolean named) {
+        CommandSourceStack s = c.getSource();
+        String a = StringArgumentType.getString(c, "a"), b = StringArgumentType.getString(c, "b");
+        String given = named ? StringArgumentType.getString(c, "name") : null;
+        return edit(c, "node " + (mid ? "split " : "insert ") + a + " " + b, () -> {
+            Node na = Manager.graph.get(a), nb = Manager.graph.get(b);
+            if (na == null || nb == null) return Result.err("No such node.");
+            String dim;
+            double x, y, z;
+            if (mid) {
+                dim = na.dim;
+                x = (na.x + nb.x) / 2.0; y = snapY((na.y + nb.y) / 2.0); z = (na.z + nb.z) / 2.0;
+            } else {
+                dim = Manager.dimId(worldOf(s));
+                Location p = s.getLocation();
+                x = snapXZ(p.getX()); y = snapY(p.getY()); z = snapXZ(p.getZ());
+            }
+            String nm = given != null ? given : Manager.graph.freshName();
+            String err = Manager.graph.insert(a, b, nm, dim, x, y, z);
+            if (err != null) return Result.err(err);
+            return Result.ok("Inserted '" + nm + "' between '" + a + "' and '" + b + "'.");
+        });
+    }
+
+    private static int link(CommandContext<CommandSourceStack> c, boolean add) {
+        String a = StringArgumentType.getString(c, "a"), b = StringArgumentType.getString(c, "b");
+        return edit(c, (add ? "link " : "unlink ") + a + " " + b, () -> {
+            boolean done = add ? Manager.graph.link(a, b) : Manager.graph.unlink(a, b);
+            if (!done) return Result.err(add ? "Both nodes must exist and be in the same dimension." : "No such node.");
+            return Result.ok((add ? "Linked " : "Unlinked ") + a + " <-> " + b);
+        });
+    }
+
+    private static int info(CommandContext<CommandSourceStack> c) {
+        Node n = Manager.graph.get(StringArgumentType.getString(c, "name"));
+        if (n == null) return fail(c, "No such node.");
+        StringBuilder sb = new StringBuilder("Node '" + n.name + "' in " + n.dim);
+        sb.append("\n pos ").append(fmt(n.x)).append(' ').append(fmt(n.y)).append(' ').append(fmt(n.z));
+        sb.append("\n radius ").append(n.radius).append(", weight ").append(n.weight);
+        sb.append(n.dwellMax > 0 ? "\n stop " + n.dwellMin + "-" + n.dwellMax + "s" : "\n not a stop");
+        if (n.links.isEmpty()) sb.append("\n links: none (nobody can ever reach or leave this node)");
+        for (String l : n.links) {
+            Node o = Manager.graph.get(l);
+            sb.append("\n -> ").append(l);
+            if (o != null) sb.append(" (").append(fmt(n.dist(o))).append(" blocks)");
+            else sb.append(" (MISSING)");
+        }
+        return ok(c, sb.toString());
+    }
+
+    private static int list(CommandContext<CommandSourceStack> c) {
+        StringBuilder sb = new StringBuilder("Nodes (" + Manager.graph.all().size() + "):");
+        for (Node n : Manager.graph.all()) {
+            sb.append("\n ").append(n.name).append(" [").append(n.links.size()).append(" links, r=").append(n.radius);
+            if (n.dwellMax > 0) sb.append(", stop ").append(n.dwellMin).append('-').append(n.dwellMax).append('s');
+            sb.append(']');
+        }
+        return ok(c, sb.toString());
+    }
+
+    // ---------- population ----------
+
+    private static int spawn(CommandContext<CommandSourceStack> c) {
+        CommandSourceStack s = c.getSource();
+        int groups = IntegerArgumentType.getInteger(c, "groups");
+        int a = IntegerArgumentType.getInteger(c, "minSize"), b = IntegerArgumentType.getInteger(c, "maxSize");
+        return edit(c, "spawn " + groups, () -> {
+            Config.Rule r = new Config.Rule();
+            r.dimension = Manager.dimId(worldOf(s));
+            r.groups = groups;
+            r.minSize = Math.min(a, b);
+            r.maxSize = Math.max(a, b);
+            Manager.config.population.add(r);
+            String warn = Manager.graph.nodesIn(r.dimension).isEmpty() ? " (no nodes in this dimension yet - they appear once you add some)" : "";
+            return Result.ok("Population rule added: " + r.groups + " groups of " + r.minSize + "-" + r.maxSize + warn);
+        });
+    }
+
+    private static int clear(CommandContext<CommandSourceStack> c) {
+        CommandSourceStack s = c.getSource();
+        return edit(c, "clear", () -> {
+            String dim = Manager.dimId(worldOf(s));
+            Manager.config.population.removeIf(r -> r.dimension.equals(dim));
+            return Result.ok("Removed all populations in " + dim + ".");
+        });
+    }
+
+    private static int status(CommandContext<CommandSourceStack> c) {
+        int viewed = 0, stuck = 0;
+        for (Group g : Manager.groups) {
+            if (g.viewers.isEmpty()) continue;
+            viewed += g.members.size();
+            for (Npc n : g.members) if (n.stuck > Viz.STUCK_SECONDS) stuck++;
+        }
+        return ok(c, "Nodes: " + Manager.graph.all().size() + " | Groups: " + Manager.groups.size()
+                + " | NPCs: " + Manager.totalNpcs() + " | NPCs currently visible to someone: " + viewed
+                + " | stuck right now: " + stuck + " | stuck hot spots: " + Viz.spots.size());
+    }
+
+    // ---------- show / debug ----------
+
+    private static int toggleShow(CommandContext<CommandSourceStack> c, Boolean force) {
+        if (!(c.getSource().getSender() instanceof Player p)) return fail(c, "Only players can use the graph view.");
+        boolean on = force != null ? force : !Viz.showing.contains(p.getUniqueId());
+        if (on) Viz.showing.add(p.getUniqueId()); else Viz.showing.remove(p.getUniqueId());
+        return ok(c, on
+                ? "Graph view ON (within " + fmt(Manager.config.vizRange) + " blocks): blue flame = node, orange flame = stop, "
+                  + "green ring = radius, white dots = links, tall white column = your chain anchor. Action bar shows the nearest node."
+                : "Graph view off.");
+    }
+
+    private static int toggleDebug(CommandContext<CommandSourceStack> c, Boolean force) {
+        if (!(c.getSource().getSender() instanceof Player p)) return fail(c, "Only players can use the debug view.");
+        boolean on = force != null ? force : !Viz.debugging.contains(p.getUniqueId());
+        if (on) Viz.debugging.add(p.getUniqueId()); else Viz.debugging.remove(p.getUniqueId());
+        return ok(c, on
+                ? "Debug view ON: yellow column = group anchor (dots = heading), blue sparks = each person's goal, "
+                  + "red cloud over a head = stuck, red ground columns = stuck hot spots. Action bar shows the nearest person. "
+                  + "/parkwalk debug stuck lists hot spots."
+                : "Debug view off.");
+    }
+
+    private static int debugStuck(CommandContext<CommandSourceStack> c) {
+        if (Viz.spots.isEmpty()) return ok(c, "No stuck hot spots recorded. (People rejoin their group after ~4 s stuck; those spots show up here.)");
+        List<Viz.Spot> sorted = new ArrayList<>(Viz.spots);
+        sorted.sort((x, y) -> Integer.compare(y.count, x.count));
+        StringBuilder sb = new StringBuilder("Stuck hot spots (worst first):");
+        for (int i = 0; i < Math.min(10, sorted.size()); i++) {
+            Viz.Spot sp = sorted.get(i);
+            sb.append("\n ").append(sp.count).append("x at ").append(fmt(sp.x)).append(' ').append(fmt(sp.y)).append(' ').append(fmt(sp.z))
+              .append(" on edge ").append(sp.where);
+            Node near = Manager.graph.nearest(sp.dim, sp.x, sp.y, sp.z);
+            if (near != null) {
+                double d = Math.sqrt(Math.pow(near.x - sp.x, 2) + Math.pow(near.y - sp.y, 2) + Math.pow(near.z - sp.z, 2));
+                sb.append(" (").append(fmt(d)).append(" from '").append(near.name).append("')");
+            }
+        }
+        sb.append("\nFix: move a node, add one at the corner, or raise a radius. /parkwalk debug clear resets the list.");
+        return ok(c, sb.toString());
+    }
+
+    // ---------- undo / redo ----------
+
+    private static int undo(CommandContext<CommandSourceStack> c, int steps, boolean isUndo) {
+        UUID me = who(c.getSource());
+        List<String> done = new ArrayList<>();
+        for (int i = 0; i < steps; i++) {
+            History.Snap s = isUndo ? History.undo(anchors.get(me)) : History.redo(anchors.get(me));
+            if (s == null) break;
+            done.add(s.label());
+            if (s.anchor() != null && Manager.graph.get(s.anchor()) != null) anchors.put(me, s.anchor());
+        }
+        if (done.isEmpty()) return fail(c, isUndo ? "Nothing to undo." : "Nothing to redo.");
+        return ok(c, (isUndo ? "Undid: " : "Redid: ") + String.join(", ", done)
+                + " (" + History.undoSize() + " undo / " + History.redoSize() + " redo left)");
+    }
+
+    private static int history(CommandContext<CommandSourceStack> c) {
+        List<String> l = History.undoLabels(10);
+        if (l.isEmpty()) return ok(c, "No edits to undo yet.");
+        StringBuilder sb = new StringBuilder("Undo history (newest first, " + History.undoSize() + " total, " + History.redoSize() + " redoable):");
+        for (int i = 0; i < l.size(); i++) sb.append("\n ").append(i + 1).append(". ").append(l.get(i));
+        return ok(c, sb.toString());
+    }
+}

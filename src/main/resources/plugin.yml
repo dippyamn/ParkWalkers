@@ -1,0 +1,10 @@
+name: ParkWalkers
+version: '${version}'
+main: dev.parkwalkers.ParkWalkers
+api-version: '1.21'
+description: Ambient NPC crowds for theme-park maps. Entities only exist while a player is near.
+author: parkwalkers
+permissions:
+  parkwalkers.admin:
+    description: Use /parkwalk (authoring, debug, crowd control)
+    default: op
