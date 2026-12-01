@@ -1,4 +1,4 @@
-# Park Walkers (Paper plugin)
+# ParkWalkers (Paper plugin)
 
 Ambient NPC crowds for theme-park maps. Pure Paper API: no Fabric, no NMS, no packet library, no other plugins needed.
 
