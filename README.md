@@ -1,6 +1,6 @@
 # ParkWalkers (Paper plugin)
 
-Ambient NPC crowds for theme-park maps. Pure Paper API: no Fabric, no NMS, no packet library, no other plugins needed.
+Ambient NPC crowds for theme-park Minecraft servers/maps. Pure Paper AP (no Fabric, no NMS, no packet library, no plugin dependents)
 
 Each walking group is just numbers (an invisible "anchor" on your node graph) until a player comes within view
 distance. Only then do its people become real entities: AI off, invulnerable, silent, non-collidable, non-persistent,
