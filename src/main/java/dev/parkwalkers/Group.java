@@ -55,15 +55,11 @@ final class Group {
         g.place(pool.get(RNG.nextInt(pool.size())));
 
         Config cfg = Manager.config;
-        List<String> skins = new ArrayList<>(cfg.skins);
-        Collections.shuffle(skins, RNG);
-
         int size = rule.minSize + RNG.nextInt(Math.max(1, rule.maxSize - rule.minSize + 1));
+        List<String> skins = pickFrom(cfg.skins, size);
+        List<String> names = pickFrom(cfg.names, size);
         for (int i = 0; i < size; i++) {
-            String skin = null;
-            if (!skins.isEmpty()) {
-                skin = (cfg.uniqueSkinsPerGroup && i < skins.size()) ? skins.get(i) : skins.get(RNG.nextInt(skins.size()));
-            }
+            String skin = skins.get(i);
             Role role = Role.FOLLOWER;
             double mul = 0.9 + RNG.nextDouble() * 0.2;
             if (i > 0) { // member 0 is always a steady follower so each group has a core
@@ -81,10 +77,43 @@ final class Group {
             double orbitR = 2.5 + RNG.nextDouble() * 2.5;
             double orbitRate = (0.5 + RNG.nextDouble() * 0.7) * (RNG.nextBoolean() ? 1 : -1);
             Npc n = new Npc(randomType(), skin, role, mul, along, lane, orbitR, orbitRate);
+            n.name = names.get(i);
             n.group = g;
             g.members.add(n);
         }
         return g;
+    }
+
+    /** One entry (or null if the list is empty) per member, random, without repeats inside a group while the list is big enough. */
+    private static List<String> pickFrom(List<String> source, int size) {
+        Config cfg = Manager.config;
+        List<String> pool = new ArrayList<>(source);
+        Collections.shuffle(pool, RNG);
+        List<String> out = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+            out.add(pool.isEmpty() ? null
+                    : (cfg.uniqueSkinsPerGroup && i < pool.size()) ? pool.get(i) : pool.get(RNG.nextInt(pool.size())));
+        }
+        return out;
+    }
+
+    /** Re-roll everyone's skin and name after either list changed. Visible people are respawned by sendMoves(). */
+    void reskin() {
+        List<String> skins = pickFrom(Manager.config.skins, members.size());
+        List<String> names = pickFrom(Manager.config.names, members.size());
+        for (int i = 0; i < members.size(); i++) {
+            Npc n = members.get(i);
+            n.skin = skins.get(i);
+            n.name = names.get(i);
+            n.despawn(); // viewed groups: sendMoves() recreates and re-shows the entity with the new skin
+        }
+    }
+
+    /** Update name tags on live entities without respawning. */
+    void refreshNames() {
+        for (Npc n : members) {
+            if (n.entity != null && n.entity.isValid()) Appearance.applyName(n.entity, n.name, Manager.config.showNames);
+        }
     }
 
     private static double lerp(double a, double b) { return a + RNG.nextDouble() * Math.max(0, b - a); }

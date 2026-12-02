@@ -75,6 +75,10 @@ public final class Config {
     public List<String> skins = new ArrayList<>();
     /** Members of one group get different skins when the skin list is big enough. */
     public boolean uniqueSkinsPerGroup = true;
+    /** Display names for name tags, picked at random per NPC, independently of the skin. */
+    public List<String> names = new ArrayList<>();
+    /** Float each person's display name above their head as a name tag (nobody gets one while `names` is empty). */
+    public boolean showNames = false;
 
     // ---- authoring visuals (/parkwalk show, /parkwalk debug) ----
     /** Only draw things within this many blocks of the admin (the client hides particles beyond ~32). */

@@ -14,7 +14,8 @@ final class Npc {
     enum Role { FOLLOWER, STRAGGLER, ORBITER }
 
     final EntityType type;
-    final String skin;
+    String skin;
+    String name;
     Group group;
 
     // personality (fixed at spawn)
@@ -79,7 +80,7 @@ final class Npc {
     /** (Re)create the entity at the person's current position. Starts hidden; Group shows it to viewers. */
     Entity spawn(World w) {
         despawn();
-        Entity e = Appearance.spawn(w, new Location(w, x, y, z, yaw, 0f), type, skin);
+        Entity e = Appearance.spawn(w, new Location(w, x, y, z, yaw, 0f), type, skin, name, Manager.config.showNames);
         entity = e;
         if (e != null) {
             Manager.npcIds.add(e.getUniqueId());

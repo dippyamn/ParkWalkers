@@ -34,6 +34,16 @@ final class ParkCommands {
         return b.buildFuture();
     };
 
+    private static final SuggestionProvider<CommandSourceStack> SKINS = (ctx, b) -> {
+        for (String s : Manager.config.skins) b.suggest(s);
+        return b.buildFuture();
+    };
+
+    private static final SuggestionProvider<CommandSourceStack> NAMES = (ctx, b) -> {
+        for (String s : Manager.config.names) b.suggest(s);
+        return b.buildFuture();
+    };
+
     static String anchorOf(UUID who) { return anchors.get(who); }
 
     static LiteralCommandNode<CommandSourceStack> build() {
@@ -106,6 +116,30 @@ final class ParkCommands {
                                         .then(Commands.argument("maxSize", IntegerArgumentType.integer(1, 16))
                                                 .executes(ParkCommands::spawn)))))
                 .then(Commands.literal("clear").executes(ParkCommands::clear))
+                .then(Commands.literal("skin")
+                        .then(Commands.literal("add")
+                                .then(Commands.argument("usernames", StringArgumentType.greedyString())
+                                        .executes(ParkCommands::skinAdd)))
+                        .then(Commands.literal("remove")
+                                .then(Commands.argument("username", StringArgumentType.word()).suggests(SKINS)
+                                        .executes(ParkCommands::skinRemove)))
+                        .then(Commands.literal("list").executes(ParkCommands::skinList))
+                        .then(Commands.literal("clear").executes(ParkCommands::skinClear)))
+                .then(Commands.literal("name")
+                        .then(Commands.literal("add")
+                                .then(Commands.argument("names", StringArgumentType.greedyString())
+                                        .executes(ParkCommands::nameAdd)))
+                        .then(Commands.literal("remove")
+                                .then(Commands.argument("name", StringArgumentType.greedyString()).suggests(NAMES)
+                                        .executes(ParkCommands::nameRemove)))
+                        .then(Commands.literal("list").executes(ParkCommands::nameList))
+                        .then(Commands.literal("clear").executes(ParkCommands::nameClear))
+                        .then(Commands.literal("show").executes(c -> names(c, true)))
+                        .then(Commands.literal("hide").executes(c -> names(c, false))))
+                .then(Commands.literal("names")
+                        .executes(c -> names(c, null))
+                        .then(Commands.literal("on").executes(c -> names(c, true)))
+                        .then(Commands.literal("off").executes(c -> names(c, false))))
                 .then(Commands.literal("status").executes(ParkCommands::status))
                 .then(Commands.literal("reload").executes(c -> {
                     Manager.reload();
@@ -389,6 +423,98 @@ final class ParkCommands {
         return ok(c, "Nodes: " + Manager.graph.all().size() + " | Groups: " + Manager.groups.size()
                 + " | NPCs: " + Manager.totalNpcs() + " | NPCs currently visible to someone: " + viewed
                 + " | stuck right now: " + stuck + " | stuck hot spots: " + Viz.spots.size());
+    }
+
+    // ---------- skins / names ----------
+
+    private static void skinsChanged() {
+        Manager.config.save(Manager.configFile());
+        for (Group g : Manager.groups) g.reskin();
+    }
+
+    private static int skinAdd(CommandContext<CommandSourceStack> c) {
+        List<String> added = new ArrayList<>(), bad = new ArrayList<>(), dup = new ArrayList<>();
+        for (String u : StringArgumentType.getString(c, "usernames").trim().split("[\\s,]+")) {
+            if (u.isEmpty()) continue;
+            if (!u.matches("[A-Za-z0-9_]{1,16}")) { bad.add(u); continue; }
+            boolean have = false;
+            for (String s : Manager.config.skins) if (s.equalsIgnoreCase(u)) have = true;
+            if (have) dup.add(u); else { Manager.config.skins.add(u); added.add(u); }
+        }
+        if (!added.isEmpty()) skinsChanged();
+        String msg = (added.isEmpty() ? "Nothing added." : "Added " + String.join(", ", added) + ".")
+                + (dup.isEmpty() ? "" : " Already in list: " + String.join(", ", dup) + ".")
+                + (bad.isEmpty() ? "" : " Not valid Java usernames: " + String.join(", ", bad) + ".")
+                + (added.isEmpty() ? "" : " (" + Manager.config.skins.size() + " skins now; people have been re-dressed.)");
+        return bad.isEmpty() || !added.isEmpty() ? ok(c, msg) : fail(c, msg);
+    }
+
+    private static int skinRemove(CommandContext<CommandSourceStack> c) {
+        String u = StringArgumentType.getString(c, "username");
+        if (!Manager.config.skins.removeIf(s -> s.equalsIgnoreCase(u))) return fail(c, "'" + u + "' is not in the skin list.");
+        skinsChanged();
+        return ok(c, "Removed " + u + " (" + Manager.config.skins.size() + " skins left).");
+    }
+
+    private static int skinList(CommandContext<CommandSourceStack> c) {
+        List<String> s = Manager.config.skins;
+        return ok(c, s.isEmpty() ? "No skins set: everybody uses the default skin. Add some with /parkwalk skin add <username>."
+                : "Skins (" + s.size() + "): " + String.join(", ", s) + " | name tags " + (Manager.config.showNames ? "shown" : "hidden"));
+    }
+
+    private static int skinClear(CommandContext<CommandSourceStack> c) {
+        int n = Manager.config.skins.size();
+        Manager.config.skins.clear();
+        skinsChanged();
+        return ok(c, "Cleared " + n + " skins; everybody uses the default skin.");
+    }
+
+    /** /parkwalk name add Alex Smith, Jo, Sam  -> commas separate names (spaces allowed inside a name). */
+    private static int nameAdd(CommandContext<CommandSourceStack> c) {
+        List<String> added = new ArrayList<>(), dup = new ArrayList<>(), bad = new ArrayList<>();
+        for (String raw : StringArgumentType.getString(c, "names").split(",")) {
+            String n = raw.trim();
+            if (n.isEmpty()) continue;
+            if (n.length() > 32) { bad.add(n); continue; }
+            boolean have = false;
+            for (String s : Manager.config.names) if (s.equalsIgnoreCase(n)) have = true;
+            if (have) dup.add(n); else { Manager.config.names.add(n); added.add(n); }
+        }
+        if (!added.isEmpty()) skinsChanged();
+        String msg = (added.isEmpty() ? "Nothing added." : "Added " + String.join(", ", added) + ".")
+                + (dup.isEmpty() ? "" : " Already in list: " + String.join(", ", dup) + ".")
+                + (bad.isEmpty() ? "" : " Too long (max 32): " + String.join(", ", bad) + ".")
+                + (added.isEmpty() ? "" : " (" + Manager.config.names.size() + " names now.)")
+                + (Manager.config.showNames ? "" : " Tags are hidden: /parkwalk name show");
+        return added.isEmpty() && !bad.isEmpty() ? fail(c, msg) : ok(c, msg);
+    }
+
+    private static int nameRemove(CommandContext<CommandSourceStack> c) {
+        String u = StringArgumentType.getString(c, "name").trim();
+        if (!Manager.config.names.removeIf(s -> s.equalsIgnoreCase(u))) return fail(c, "'" + u + "' is not in the name list.");
+        skinsChanged();
+        return ok(c, "Removed " + u + " (" + Manager.config.names.size() + " names left).");
+    }
+
+    private static int nameList(CommandContext<CommandSourceStack> c) {
+        List<String> s = Manager.config.names;
+        return ok(c, s.isEmpty() ? "No names set. Add some with /parkwalk name add <name>[, <name>...]"
+                : "Names (" + s.size() + "): " + String.join(", ", s) + " | tags " + (Manager.config.showNames ? "shown" : "hidden"));
+    }
+
+    private static int nameClear(CommandContext<CommandSourceStack> c) {
+        int n = Manager.config.names.size();
+        Manager.config.names.clear();
+        skinsChanged();
+        return ok(c, "Cleared " + n + " names.");
+    }
+
+    private static int names(CommandContext<CommandSourceStack> c, Boolean force) {
+        boolean on = force != null ? force : !Manager.config.showNames;
+        Manager.config.showNames = on;
+        Manager.config.save(Manager.configFile());
+        for (Group g : Manager.groups) g.refreshNames();
+        return ok(c, "Name tags " + (on ? "ON: each person shows a random name from /parkwalk name list (nobody has one while that list is empty)." : "OFF."));
     }
 
     // ---------- show / debug ----------
