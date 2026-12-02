@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -184,6 +185,51 @@ public final class Graph {
                 if (o != null && o != n && o.dim.equals(n.dim)) n.neighbors.add(o);
             }
         }
+    }
+
+    /**
+     * Pick a destination (weighted by node weight, uniform when weights are equal) among nodes reachable from
+     * {@code start}, preferring ones at least {@code minDist} away, and return the shortest route to it
+     * (nodes after {@code start}). Null if nothing is reachable.
+     */
+    public static List<Node> randomTrip(Node start, java.util.Random rng, double minDist) {
+        Map<Node, Double> dist = new java.util.HashMap<>();
+        Map<Node, Node> prev = new java.util.HashMap<>();
+        java.util.PriorityQueue<Object[]> pq = new java.util.PriorityQueue<>((p, q) -> Double.compare((Double) p[0], (Double) q[0]));
+        dist.put(start, 0.0);
+        pq.add(new Object[] {0.0, start});
+        while (!pq.isEmpty()) {
+            Object[] top = pq.poll();
+            Node u = (Node) top[1];
+            double du = (Double) top[0];
+            if (du > dist.getOrDefault(u, Double.MAX_VALUE)) continue;
+            for (Node v : u.neighbors) {
+                double nd = du + Math.max(0.01, u.dist(v));
+                if (nd < dist.getOrDefault(v, Double.MAX_VALUE)) {
+                    dist.put(v, nd);
+                    prev.put(v, u);
+                    pq.add(new Object[] {nd, v});
+                }
+            }
+        }
+        List<Node> far = new ArrayList<>(), any = new ArrayList<>();
+        for (Map.Entry<Node, Double> e : dist.entrySet()) {
+            Node n = e.getKey();
+            if (n == start || n.weight <= 0) continue;
+            any.add(n);
+            if (e.getValue() >= minDist) far.add(n);
+        }
+        List<Node> pool = far.isEmpty() ? any : far;
+        if (pool.isEmpty()) return null;
+        double total = 0;
+        for (Node n : pool) total += n.weight;
+        double r = rng.nextDouble() * total;
+        Node dest = pool.get(pool.size() - 1);
+        for (Node n : pool) { r -= n.weight; if (r <= 0) { dest = n; break; } }
+        List<Node> path = new ArrayList<>();
+        for (Node n = dest; n != null && n != start; n = prev.get(n)) path.add(n);
+        Collections.reverse(path);
+        return path;
     }
 
     public static Graph load(Path file) {

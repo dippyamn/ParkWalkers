@@ -52,6 +52,7 @@ final class Manager {
 
     static void reload() {
         History.clear();
+        Pathing.clearCache(); // re-read terrain (blocks may have changed)
         for (Group g : groups) g.hideAll();
         groups.clear();
         config = Config.load(configFile());
@@ -130,6 +131,7 @@ final class Manager {
     static void tick() {
         if (groups.isEmpty()) return;
         ticks++;
+        Pathing.newTick();
         for (Group g : groups) g.tick();
         if (ticks % Math.max(1, config.visibilityIntervalTicks) == 0) updateVisibility();
 

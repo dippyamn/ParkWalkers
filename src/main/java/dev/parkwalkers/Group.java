@@ -34,6 +34,13 @@ final class Group {
     final Set<Player> viewers = new HashSet<>();
 
     Node from, to, prev;
+    /** Terrain-aware polyline for the current edge (null = straight line). */
+    Pathing.Route route;
+    /** Planner groups pick a destination and follow the shortest route; the others pick a random next node at every junction. */
+    boolean planner;
+    private final List<Node> plan = new ArrayList<>();
+    private Node dest;
+    private static final double[] TMP = new double[3];
     double edgeLen = 1, progress, speed, dwell, speedFactor = 1;
     double x, y, z;
     float heading, targetHeading;
@@ -52,6 +59,7 @@ final class Group {
         List<Node> pool = Manager.graph.nodesIn(rule.dimension);
         if (pool.isEmpty()) return null;
         Group g = new Group(rule);
+        g.planner = RNG.nextDouble() < Manager.config.destinationFraction;
         g.place(pool.get(RNG.nextInt(pool.size())));
 
         Config cfg = Manager.config;
@@ -132,6 +140,9 @@ final class Group {
     private void place(Node node) {
         from = node;
         prev = null;
+        plan.clear();
+        dest = null;
+        route = null;
         dwell = 0;
         speedFactor = 1;
         speed = Manager.config.minSpeed + RNG.nextDouble() * Math.max(0, Manager.config.maxSpeed - Manager.config.minSpeed);
@@ -152,17 +163,15 @@ final class Group {
             if (pool.isEmpty()) return false;
             place(pool.get(RNG.nextInt(pool.size())));
         } else if (to == null) {
+            plan.clear();
+            dest = null;
             pickNext();
         } else {
-            // A node may have been moved: keep the same relative position on the (new) edge.
-            double len = Math.max(0.01, from.dist(to));
-            if (Math.abs(len - edgeLen) > 1e-6) {
-                progress *= len / edgeLen;
-                edgeLen = len;
-                double dx = to.x - from.x, dz = to.z - from.z;
-                if (dx * dx + dz * dz > 1e-6) targetHeading = (float) Math.toDegrees(Math.atan2(-dx, dz));
-                placeOnEdge();
-            }
+            // A node may have been moved (or links edited): keep the same relative position on the (new) edge.
+            plan.clear();
+            dest = null;
+            loadEdge(progress / Math.max(0.01, edgeLen));
+            placeOnEdge();
         }
         return true;
     }
@@ -173,6 +182,7 @@ final class Group {
         age++;
         if (viewers.isEmpty()) speedFactor = 1;
         if (to == null) return;
+        if (route == null && !viewers.isEmpty() && world != null && ((int) age & 7) == 0) resolveRoute();
         if (dwell > 0) { dwell--; return; }
 
         progress += speed * speedFactor / 20.0;
@@ -180,8 +190,9 @@ final class Group {
             double carry = progress - edgeLen;
             prev = from;
             from = to;
+            boolean atDest = planner && from == dest;
             pickNext();
-            if (from.dwellMax > 0) {
+            if (from.dwellMax > 0 && (!planner || atDest)) {
                 dwell = (from.dwellMin + RNG.nextDouble() * Math.max(0, from.dwellMax - from.dwellMin)) * 20.0;
                 progress = 0;
                 break;
@@ -194,29 +205,70 @@ final class Group {
 
     private void pickNext() {
         List<Node> nb = from.neighbors;
-        if (nb.isEmpty()) { to = null; return; }
+        if (nb.isEmpty()) { to = null; route = null; return; }
         Node choice = null;
-        if (nb.size() == 1) {
-            choice = nb.get(0);
-        } else {
-            double total = 0;
-            for (Node n : nb) if (n != prev) total += Math.max(0.0001, n.weight);
-            double r = RNG.nextDouble() * total;
-            for (Node n : nb) {
-                if (n == prev) continue;
-                r -= Math.max(0.0001, n.weight);
-                if (r <= 0) { choice = n; break; }
+        if (planner) {
+            if (!plan.isEmpty() && !nb.contains(plan.get(0))) { plan.clear(); dest = null; }
+            if (plan.isEmpty()) {
+                List<Node> trip = Graph.randomTrip(from, RNG, Manager.config.minTripDistance);
+                if (trip != null && !trip.isEmpty()) { plan.addAll(trip); dest = trip.get(trip.size() - 1); }
             }
-            if (choice == null) choice = nb.get(RNG.nextInt(nb.size()));
+            if (!plan.isEmpty()) choice = plan.remove(0);
+        }
+        if (choice == null) {
+            if (nb.size() == 1) {
+                choice = nb.get(0);
+            } else {
+                double total = 0;
+                for (Node n : nb) if (n != prev) total += Math.max(0.0001, n.weight);
+                double r = RNG.nextDouble() * total;
+                for (Node n : nb) {
+                    if (n == prev) continue;
+                    r -= Math.max(0.0001, n.weight);
+                    if (r <= 0) { choice = n; break; }
+                }
+                if (choice == null) choice = nb.get(RNG.nextInt(nb.size()));
+            }
         }
         to = choice;
-        edgeLen = Math.max(0.01, from.dist(to));
-        double dx = to.x - from.x, dz = to.z - from.z;
-        if (dx * dx + dz * dz > 1e-6) targetHeading = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        loadEdge(-1);
+    }
+
+    /** Set up the edge from->to: terrain route if one is known (or can be computed now), else a straight line. */
+    private void loadEdge(double keepFraction) {
+        if (to == null) { route = null; return; }
+        route = Pathing.get(world, from, to, !viewers.isEmpty() && world != null);
+        edgeLen = route != null ? route.total : Math.max(0.01, from.dist(to));
+        float h = route != null ? route.heading(0) : Float.NaN;
+        if (Float.isNaN(h)) {
+            double dx = to.x - from.x, dz = to.z - from.z;
+            if (dx * dx + dz * dz > 1e-6) h = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        }
+        if (!Float.isNaN(h)) targetHeading = h;
+        if (keepFraction >= 0) progress = Math.min(1.0, keepFraction) * edgeLen;
+    }
+
+    /** A viewed group on a straight edge: try to get a terrain route now (keeps its relative position). */
+    private void resolveRoute() {
+        if (to == null || world == null) return;
+        Pathing.Route r = Pathing.get(world, from, to, true);
+        if (r == null) return;
+        double frac = progress / Math.max(0.01, edgeLen);
+        route = r;
+        edgeLen = r.total;
+        progress = frac * edgeLen;
+        placeOnEdge();
     }
 
     private void placeOnEdge() {
         if (to == null) { x = from.x; y = from.y; z = from.z; return; }
+        if (route != null) {
+            route.at(progress, TMP);
+            x = TMP[0]; y = TMP[1]; z = TMP[2];
+            float h = route.heading(progress);
+            if (!Float.isNaN(h)) targetHeading = h;
+            return;
+        }
         double t = Math.min(1.0, progress / edgeLen);
         x = from.x + (to.x - from.x) * t;
         y = from.y + (to.y - from.y) * t;
@@ -266,6 +318,8 @@ final class Group {
             n.pause = RNG.nextDouble() * 2;
             n.stuck = 0;
             n.lookTimer = 0;
+            n.watch = 0;
+            n.watchCool = 0;
             placed.add(n);
         }
     }
@@ -295,6 +349,7 @@ final class Group {
             maxD2 = Math.max(maxD2, dA2);
 
             double gx, gz, vmax;
+            if (n.watchCool > 0) n.watchCool -= dt;
             if (cfg.startleEnabled && anyLoud) triggerStartle(n);
             if (n.startle > 0) {
                 // Spooked: freeze for a beat and face the disturbance, then back away from it.
@@ -315,6 +370,17 @@ final class Group {
                     gz = n.z + oz / ol * 3.0;
                     vmax = cfg.startleSpeed * (0.6 + 0.4 * n.skittish);
                 }
+            } else if (n.watch > 0) {
+                // Unbothered but curious: stop and follow the player with their head for a moment.
+                n.watch -= dt;
+                if (n.watch <= 0) n.watchCool = cfg.watchCooldownSeconds;
+                n.hasWander = false;
+                n.mode = "watching you";
+                Player wp = nearestViewer(n, Math.max(cfg.startleRadius * 2, 12.0));
+                if (wp != null) { n.fx = wp.getX(); n.fz = wp.getZ(); }
+                n.idleYaw = (float) Math.toDegrees(Math.atan2(-(n.fx - n.x), n.fz - n.z));
+                n.lookTimer = 1.0;
+                gx = n.x; gz = n.z; vmax = 0;
             } else if (dwelling) {
                 // Explore the stop's area: amble to random spots, linger, repeat.
                 if (n.pause > 0) {
@@ -390,6 +456,13 @@ final class Group {
             if (Manager.spectator(p) || Manager.state(p).loud <= 0) continue;
             double dx = p.getX() - n.x, dz = p.getZ() - n.z;
             if (dx * dx + dz * dz > rad * rad || Math.abs(p.getY() - n.y) > 3.0) continue;
+            if (n.watch > 0) { n.fx = p.getX(); n.fz = p.getZ(); return; } // already watching: just keep tracking
+            if (n.startle <= 0 && n.watchCool <= 0 && cfg.watchChance > 0
+                    && RNG.nextDouble() < Math.min(1.0, cfg.watchChance * (1.5 - n.skittish))) {
+                n.watch = cfg.watchSeconds * (0.7 + RNG.nextDouble() * 0.6);
+                n.fx = p.getX(); n.fz = p.getZ();
+                return;
+            }
             if (n.startle <= 0) n.reaction = 0.15 + RNG.nextDouble() * 0.35;
             n.startle = cfg.startleSeconds * (0.7 + RNG.nextDouble() * 0.6);
             n.fx = p.getX();
@@ -554,7 +627,7 @@ final class Group {
                 }
                 n.lookTimer = 2.0 + RNG.nextDouble() * 6.0;
             }
-            n.yaw = approach(n.yaw, n.idleYaw, n.startle > 0 ? 45f : 20f);
+            n.yaw = approach(n.yaw, n.idleYaw, n.startle > 0 || n.watch > 0 ? 45f : 20f);
         }
     }
 
@@ -572,8 +645,9 @@ final class Group {
     void show(Player p) {
         World w = p.getWorld();
         if (viewers.isEmpty()) {
-            initMembers(w);
             world = w;
+            if (route == null) resolveRoute();
+            initMembers(w);
             spawnAll(w);
         }
         world = w;

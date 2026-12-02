@@ -44,6 +44,8 @@ final class Npc {
     float idleYaw;
     // startle state
     double startle, reaction, fx, fz;
+    /** Seconds left of standing still and watching a disturbing player; cooldown before they may watch again. */
+    double watch, watchCool;
     // debug view (/parkwalk debug): what this person is currently trying to do
     double gx, gz, vmax;
     String mode = "";

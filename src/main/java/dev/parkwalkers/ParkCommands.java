@@ -103,6 +103,12 @@ final class ParkCommands {
                                         .executes(ParkCommands::info)))
                         .then(Commands.literal("list").executes(ParkCommands::list)))
                 .then(Commands.literal("link")
+                        .then(Commands.literal("near")
+                                .then(Commands.argument("name", StringArgumentType.word()).suggests(NODES)
+                                        .executes(c -> linkNear(c, 6.0))
+                                        .then(Commands.argument("radius", DoubleArgumentType.doubleArg(0.5, 64))
+                                                .executes(c -> linkNear(c, DoubleArgumentType.getDouble(c, "radius"))))))
+                        .then(Commands.literal("here").executes(ParkCommands::linkHere))
                         .then(Commands.argument("a", StringArgumentType.word()).suggests(NODES)
                                 .then(Commands.argument("b", StringArgumentType.word()).suggests(NODES)
                                         .executes(c -> link(c, true)))))
@@ -116,6 +122,18 @@ final class ParkCommands {
                                         .then(Commands.argument("maxSize", IntegerArgumentType.integer(1, 16))
                                                 .executes(ParkCommands::spawn)))))
                 .then(Commands.literal("clear").executes(ParkCommands::clear))
+                .then(Commands.literal("wand")
+                        .then(Commands.literal("popularity").executes(c -> {
+                            if (!(c.getSource().getSender() instanceof Player p)) return fail(c, "Only players can hold the rod.");
+                            p.getInventory().addItem(Wand.createPopularity());
+                            return ok(c, "Given a Popularity Rod. Right-click near a node: more popular (+0.5). Left-click: less popular (-0.5). Sneak: steps of 2.");
+                        }))
+                        .executes(c -> {
+                    if (!(c.getSource().getSender() instanceof Player p)) return fail(c, "Only players can hold the wand.");
+                    p.getInventory().addItem(Wand.create());
+                    return ok(c, "Given a Park Walkers Wand. Right-click: add a node auto-linked to nodes within "
+                            + fmt(Manager.config.wandLinkRadius) + " blocks. Sneak + right-click: add without links. Left-click: remove the nearest node.");
+                }))
                 .then(Commands.literal("skin")
                         .then(Commands.literal("add")
                                 .then(Commands.argument("usernames", StringArgumentType.greedyString())
@@ -200,13 +218,77 @@ final class ParkCommands {
      * onto the undo stack and the result saved + synced to the live groups.
      */
     private static int edit(CommandContext<CommandSourceStack> c, String label, Edit e) {
-        History.Snap before = History.capture(label, anchors.get(who(c.getSource())));
-        Result r = e.run();
+        Result r = applyEdit(who(c.getSource()), label, e);
         if (r.error() != null) return fail(c, r.error());
+        return ok(c, r.message());
+    }
+
+    private static Result applyEdit(UUID who, String label, Edit e) {
+        History.Snap before = History.capture(label, anchors.get(who));
+        Result r = e.run();
+        if (r.error() != null) return r;
         History.push(before);
         Manager.saveAll();
         Manager.sync();
-        return ok(c, r.message());
+        return r;
+    }
+
+    // ---------- wand (see Wand / Events) ----------
+
+    /** Add a node at {@code at}; with {@code link}, connect it to every node within wandLinkRadius. */
+    static void wandAdd(Player p, Location at, boolean link) {
+        Result r = applyEdit(p.getUniqueId(), "wand add", () -> {
+            String dim = Manager.dimId(at.getWorld());
+            String nm = Manager.graph.freshName();
+            Node n = Manager.graph.add(nm, dim, snapXZ(at.getX()), snapY(at.getY()), snapXZ(at.getZ()));
+            if (n == null) return Result.err("Could not add a node here.");
+            int linked = 0;
+            double rad = Manager.config.wandLinkRadius;
+            if (link) {
+                for (Node o : Manager.graph.nodesIn(dim)) {
+                    if (o == n || n.dist(o) > rad) continue;
+                    if (Manager.graph.link(nm, o.name)) linked++;
+                }
+            }
+            anchors.put(p.getUniqueId(), nm);
+            return Result.ok("Added '" + nm + "'" + (link ? ", linked to " + linked + " node(s) within " + fmt(rad) + " blocks" : " (no links)")
+                    + (link && linked == 0 ? " - NOT LINKED yet" : ""));
+        });
+        p.sendActionBar(Component.text(r.error() != null ? r.error() : r.message(), r.error() != null ? NamedTextColor.RED : NamedTextColor.GREEN));
+    }
+
+    /** Popularity rod: change the weight of the node nearest {@code near} (within 3 blocks). */
+    static void wandWeight(Player p, Location near, boolean down, boolean big) {
+        Result r = applyEdit(p.getUniqueId(), "wand popularity", () -> {
+            String dim = Manager.dimId(near.getWorld());
+            Node n = Manager.graph.nearest(dim, near.getX(), near.getY(), near.getZ());
+            if (n == null) return Result.err("No nodes here.");
+            double dx = n.x - near.getX(), dy = n.y - near.getY(), dz = n.z - near.getZ();
+            if (Math.sqrt(dx * dx + dy * dy + dz * dz) > 3.0) return Result.err("No node within 3 blocks of that spot.");
+            double step = big ? 2.0 : 0.5;
+            double w = Math.max(0, Math.round((n.weight + (down ? -step : step)) * 100.0) / 100.0);
+            if (w == n.weight) return Result.err("'" + n.name + "' popularity is already " + fmt(w) + ".");
+            n.weight = w;
+            double total = 0;
+            for (Node o : Manager.graph.nodesIn(dim)) total += o.weight;
+            String share = total > 0 ? " (~" + Math.round(w / total * 100) + "% of destination picks)" : "";
+            return Result.ok("'" + n.name + "' popularity " + fmt(w) + share + (w == 0 ? " - nobody will choose it as a destination" : ""));
+        });
+        p.sendActionBar(Component.text(r.error() != null ? r.error() : r.message(), r.error() != null ? NamedTextColor.RED : NamedTextColor.GOLD));
+    }
+
+    /** Remove the node nearest {@code near} if it is within 3 blocks. */
+    static void wandRemove(Player p, Location near) {
+        Result r = applyEdit(p.getUniqueId(), "wand remove", () -> {
+            Node n = Manager.graph.nearest(Manager.dimId(near.getWorld()), near.getX(), near.getY(), near.getZ());
+            if (n == null) return Result.err("No nodes here.");
+            double dx = n.x - near.getX(), dy = n.y - near.getY(), dz = n.z - near.getZ();
+            if (Math.sqrt(dx * dx + dy * dy + dz * dz) > 3.0) return Result.err("No node within 3 blocks of that spot.");
+            String name = n.name;
+            Manager.graph.remove(name);
+            return Result.ok("Removed '" + name + "' (/parkwalk undo brings it back)");
+        });
+        p.sendActionBar(Component.text(r.error() != null ? r.error() : r.message(), r.error() != null ? NamedTextColor.RED : NamedTextColor.YELLOW));
     }
 
     private static World worldOf(CommandSourceStack s) { return s.getLocation().getWorld(); }
@@ -232,6 +314,15 @@ final class ParkCommands {
             if (chain && prev != null) {
                 Node pn = Manager.graph.get(prev);
                 if (pn != null && Manager.graph.link(prev, nm)) msg += " linked to '" + prev + "'";
+            }
+            double ar = Manager.config.autoLinkRadius;
+            if (chain && ar > 0) {
+                int extra = 0;
+                for (Node o : Manager.graph.nodesIn(dim)) {
+                    if (o == n || n.links.contains(o.name)) continue;
+                    if (n.dist(o) <= ar && Manager.graph.link(nm, o.name)) extra++;
+                }
+                if (extra > 0) msg += " + " + extra + " nearby (auto-link " + fmt(ar) + ")";
             }
             anchors.put(who(s), nm);
             return Result.ok(msg + ".");
@@ -356,6 +447,38 @@ final class ParkCommands {
             boolean done = add ? Manager.graph.link(a, b) : Manager.graph.unlink(a, b);
             if (!done) return Result.err(add ? "Both nodes must exist and be in the same dimension." : "No such node.");
             return Result.ok((add ? "Linked " : "Unlinked ") + a + " <-> " + b);
+        });
+    }
+
+    /** link near <name> [radius]: connect a node to every unlinked node within radius blocks. */
+    private static int linkNear(CommandContext<CommandSourceStack> c, double radius) {
+        String name = StringArgumentType.getString(c, "name");
+        return edit(c, "link near " + name, () -> {
+            Node n = Manager.graph.get(name);
+            if (n == null) return Result.err("No such node.");
+            List<String> added = new ArrayList<>();
+            for (Node o : Manager.graph.nodesIn(n.dim)) {
+                if (o == n || n.links.contains(o.name) || n.dist(o) > radius) continue;
+                if (Manager.graph.link(name, o.name)) added.add(o.name);
+            }
+            if (added.isEmpty()) return Result.err("No unlinked nodes within " + fmt(radius) + " blocks of '" + name + "'.");
+            return Result.ok("Linked '" + name + "' to " + String.join(", ", added) + ".");
+        });
+    }
+
+    /** link here: connect your chain anchor to the existing node nearest you, then continue chaining from that node. */
+    private static int linkHere(CommandContext<CommandSourceStack> c) {
+        CommandSourceStack s = c.getSource();
+        String anchor = anchors.get(who(s));
+        if (anchor == null || Manager.graph.get(anchor) == null) return fail(c, "No chain anchor yet. Use /parkwalk node add or node anchor <name> first.");
+        return edit(c, "link here", () -> {
+            Location p = s.getLocation();
+            Node near = Manager.graph.nearest(Manager.dimId(worldOf(s)), p.getX(), p.getY(), p.getZ());
+            if (near == null) return Result.err("No node in this dimension.");
+            if (near.name.equals(anchor)) return Result.err("The nearest node is your anchor itself. Stand next to the node you want to connect to.");
+            if (!Manager.graph.link(anchor, near.name)) return Result.err("Could not link.");
+            anchors.put(who(s), near.name);
+            return Result.ok("Linked '" + anchor + "' to nearest node '" + near.name + "' (" + fmt(Manager.graph.get(anchor).dist(near)) + " blocks). Chaining continues from '" + near.name + "'.");
         });
     }
 
